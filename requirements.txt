@@ -1,0 +1,11 @@
+numpy
+pandas
+scipy
+scikit-learn
+joblib
+
+tensorflow
+
+fastapi
+pydantic
+uvicorn[standard]
