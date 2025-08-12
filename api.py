@@ -8,7 +8,6 @@ import pandas as pd
 import joblib, json, os
 from tensorflow.keras.models import load_model
 
-# === Rutas de artefactos (mismo folder) ===
 ENCODERS_IN = "encoders.pkl"
 SCALER_IN = "scaler.pkl"
 MODEL_IN = "modelo_estudiantes.h5"
@@ -24,7 +23,6 @@ FEATURES = [
     "num_previous_subjects",
 ]
 
-# -------------------- Pydantic models --------------------
 class HistItem(BaseModel):
     subject__name: Optional[str] = None
     teacher__name: Optional[str] = None
@@ -33,7 +31,6 @@ class HistItem(BaseModel):
     period: Optional[int] = None
     observations: Optional[str] = None
 
-    # admitir variantes (subjectName/teacher)
     subjectName: Optional[str] = None
     teacher: Optional[str] = None
 
@@ -70,7 +67,6 @@ class PredictResponse(BaseModel):
     n_materias: int
     resultados: List[PredictItem]
 
-# -------------------- Utilidades --------------------
 def _normalize_text_series(s: pd.Series) -> pd.Series:
     s = s.astype(str).str.strip()
     return s.apply(lambda x: " ".join(x.split()))
@@ -84,7 +80,6 @@ def _encode_with_growth(series: pd.Series, le):
     return le.transform(series)
 
 def _hist_to_df(items: List[HistItem]) -> pd.DataFrame:
-    # mapear keys alternas
     rows = []
     for it in items:
         d = it.model_dump()
@@ -101,7 +96,7 @@ def _hist_to_df(items: List[HistItem]) -> pd.DataFrame:
             }
         )
     df = pd.DataFrame(rows)
-    # normalizar
+
     df["subject__name"] = _normalize_text_series(df["subject__name"])
     df["teacher__name"] = _normalize_text_series(df["teacher__name"]).replace({"": "DESCONOCIDO"})
     df["number"] = pd.to_numeric(df["number"], errors="coerce").fillna(0.0)
@@ -135,7 +130,7 @@ def _ensure_target_aprobacion(df_hist: pd.DataFrame) -> pd.DataFrame:
     df = df_hist.copy()
     obs = df["observations"].astype(str).str.upper().str.strip()
     nota = pd.to_numeric(df["number"], errors="coerce").fillna(0)
-    # reprobado/retirado o nota < 70 => 0
+
     aprobado = (~obs.isin({"RO", "RE"})) & (nota >= 70)
     df["target"] = aprobado.astype(int)
     return df
@@ -148,16 +143,12 @@ def _agregados_historial(df_hist: pd.DataFrame):
     failed = int(nprev - passed)
     return avg, passed, failed, nprev
 
-# -------------------- App y artefactos --------------------
 app = FastAPI(title="Modelo de Dificultad por Estudiante", version="1.0.0")
 
-# --- CORS: dev sin errores, prod configurable por ENV ---
-# Si ALLOWED_ORIGINS="*" -> abre todo (sin credenciales). Ej: http://localhost:3000, etc.
-# Si defines ALLOWED_ORIGINS="https://tu-front.com,https://otro.com" -> restringe orígenes y permite credenciales.
 allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "*").strip()
 if allowed_origins_env == "*":
     _origins = ["*"]
-    _allow_credentials = False  # con "*" no se deben enviar credenciales
+    _allow_credentials = False  
 else:
     _origins = [o.strip() for o in allowed_origins_env.split(",") if o.strip()]
     _allow_credentials = True
@@ -168,16 +159,14 @@ app.add_middleware(
     allow_credentials=_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
-    # expose_headers=["*"],  # descomenta si necesitas leer headers desde el front
     max_age=86400,
 )
-# --- Fin CORS ---
 
 class _State:
     encoders: Any = None
     scaler: Any = None
     model: Any = None
-    threshold_file: float = 0.5  # como fue guardado (prob. de aprobación por defecto)
+    threshold_file: float = 0.5  
 
 STATE = _State()
 
@@ -196,12 +185,10 @@ def _load_artifacts():
 def health():
     return {"status": "ok"}
 
-# -------------------- Endpoint principal --------------------
 @app.post("/predict", response_model=PredictResponse)
 def predict(req: PredictRequest):
     df_hist = _hist_to_df(req.historial)
 
-    # Filtro temporal opcional (para evitar fuga del período actual)
     if req.current_year is not None and req.current_period is not None:
         if {"year", "period"}.issubset(df_hist.columns):
             df_hist = df_hist[
@@ -216,7 +203,6 @@ def predict(req: PredictRequest):
     if df_act.empty:
         raise HTTPException(status_code=400, detail="Debes enviar al menos una materia actual.")
 
-    # Armar features
     df_features = df_act.assign(
         avg_grade_previous=avg_prev,
         passed_previous=pass_prev,
@@ -224,42 +210,36 @@ def predict(req: PredictRequest):
         num_previous_subjects=n_prev,
     )[FEATURES]
 
-    # Codificar categóricas con crecimiento (tolerar nuevas clases)
+    
     for c in CAT_COLS:
         df_features[c] = _encode_with_growth(df_features[c], STATE.encoders[c])
 
-    # Escalar
     X_scaled = STATE.scaler.transform(df_features[FEATURES])
 
-    # El modelo actual devuelve PROB. DE APROBACIÓN -> convertir a dificultad
     proba_aprob = STATE.model.predict(X_scaled, verbose=0).ravel()
     proba_dif = 1.0 - proba_aprob
 
-    # Elegir umbral para dificultad
     opts = req.options or Options()
     if opts.threshold_es == "aprobacion":
         thr_diff = 1.0 - STATE.threshold_file
     else:
         thr_diff = STATE.threshold_file
 
-    # Holgura para "Alto"
     alto_thr = min(0.99, max(thr_diff + opts.holgura, opts.min_alto))
 
-    # construir salida
     out = df_act.copy()
     out["prob_dificultad"] = proba_dif
     out["necesita_apoyo"] = out["prob_dificultad"] >= thr_diff
 
-    # Nivel (con preventivo opcional)
     if opts.include_preventivo:
         preventivo_mask = (out["prob_dificultad"] >= opts.base_preventivo) & (out["prob_dificultad"] < thr_diff)
     else:
         preventivo_mask = pd.Series([False] * len(out), index=out.index)
 
     condiciones = [
-        out["prob_dificultad"] >= alto_thr,  # Alto
-        (out["prob_dificultad"] >= thr_diff) & (out["prob_dificultad"] < alto_thr),  # Medio
-        preventivo_mask,  # Preventivo
+        out["prob_dificultad"] >= alto_thr,  
+        (out["prob_dificultad"] >= thr_diff) & (out["prob_dificultad"] < alto_thr),  
+        preventivo_mask,  
     ]
     niveles = ["Alto", "Medio", "Preventivo"]
     out["nivel"] = np.select(condiciones, niveles, default="Bajo")
@@ -285,4 +265,4 @@ def predict(req: PredictRequest):
         resultados=resultados,
     )
 
-# (opcional) ejecutar directo: uvicorn api:app --reload --port 8000
+#uvicorn api:app --reload --port 8000

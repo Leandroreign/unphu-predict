@@ -22,7 +22,7 @@ FEATURES = ["subject__name", "teacher__name",
             "avg_grade_previous", "passed_previous",
             "failed_previous", "num_previous_subjects"]
 
-BETA = 0.5  # <— prioriza precisión. Usa 1.0 para F1 o 2.0 si prefieres recall alto.
+BETA = 0.5  
 
 def metrics_at_threshold(y_true, y_proba, t):
     y_pred = (y_proba >= t).astype(int)
@@ -36,7 +36,6 @@ def metrics_at_threshold(y_true, y_proba, t):
 def main():
     df = pd.read_csv(CSV_IN)
 
-    # Encoders
     encoders = {}
     for col in CAT_COLS:
         le = LabelEncoder()
@@ -48,22 +47,18 @@ def main():
     X = df[FEATURES].copy()
     y = df["target"].astype(int).values
 
-    # Escalado
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
     joblib.dump(scaler, SCALER_OUT)
 
-    # Split estratificado
     X_train, X_val, y_train, y_val = train_test_split(
         X_scaled, y, test_size=0.2, random_state=42, stratify=y
     )
 
-    # class_weight por si hay desbalance
     classes = np.array([0, 1])
     weights = compute_class_weight(class_weight="balanced", classes=classes, y=y_train)
     class_weight = {0: float(weights[0]), 1: float(weights[1])}
 
-    # Modelo
     model = Sequential([
         Dense(32, activation="relu", input_shape=(X_train.shape[1],)),
         Dense(16, activation="relu"),
@@ -79,29 +74,26 @@ def main():
               verbose=1,
               class_weight=class_weight)
 
-    # Eval + selección de umbral
     y_val_proba = model.predict(X_val, verbose=0).ravel()
-    ts = np.linspace(0.05, 0.95, 91)  # barrido de umbrales
+    ts = np.linspace(0.05, 0.95, 91) 
     scores = []
     for t in ts:
         p, r, f1, fbeta, acc = metrics_at_threshold(y_val, y_val_proba, t)
         scores.append((t, p, r, f1, fbeta, acc))
 
-    # Elige el umbral que maximiza F_beta (más precisión con BETA=0.5)
     best = max(scores, key=lambda x: x[4])
     t_star, p, r, f1, fbeta, acc = best
 
-    print(f"🔎 Mejor umbral (F{BETA}): {t_star:.3f}")
-    print(f"   precision={p:.3f} recall={r:.3f} f1={f1:.3f} acc={acc:.3f}")
+    print(f"Mejor umbral (F{BETA}): {t_star:.3f}")
+    print(f"precision={p:.3f} recall={r:.3f} f1={f1:.3f} acc={acc:.3f}")
 
-    # Guardar
     model.save(MODEL_OUT)
     with open(THRESHOLD_OUT, "w", encoding="utf-8") as f:
         json.dump({"threshold": float(t_star), "beta": BETA}, f)
 
-    print(f"✅ Modelo: {MODEL_OUT}")
-    print(f"🧩 Artefactos: {ENCODERS_OUT}, {SCALER_OUT}")
-    print(f"📝 Umbral guardado en: {THRESHOLD_OUT}")
+    print(f"Modelo: {MODEL_OUT}")
+    print(f"Artefactos: {ENCODERS_OUT}, {SCALER_OUT}")
+    print(f"Umbral guardado en: {THRESHOLD_OUT}")
 
 if __name__ == "__main__":
     main()
